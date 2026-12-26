@@ -40,11 +40,17 @@ void main() {
   late Directory tmp;
   late String path;
 
-  // The screen does real file IO, which needs real time to complete.
-  Future<void> settle(WidgetTester tester) async {
-    for (var i = 0; i < 15; i++) {
+  // The screen does real file IO, so wait for what should appear rather than
+  // for a fixed time, which slow CI machines overrun.
+  Future<void> waitFor(WidgetTester tester, Finder finder) async {
+    for (var i = 0; i < 500 && finder.evaluate().isEmpty; i++) {
       await tester.runAsync(
           () => Future<void>.delayed(const Duration(milliseconds: 20)));
+      await tester.pump(const Duration(milliseconds: 20));
+    }
+    expect(finder, findsOneWidget);
+    // Let dialogs and snack bars finish animating so they can be tapped.
+    for (var i = 0; i < 5; i++) {
       await tester.pump(const Duration(milliseconds: 100));
     }
   }
@@ -61,7 +67,7 @@ void main() {
       overrides: [githubSyncProvider.overrideWith((ref) async => sync)],
       child: const RecipesApp(),
     ));
-    await settle(tester);
+    await waitFor(tester, find.text('Save'));
   }
 
   testWidgets('saving offers an upload', (tester) async {
@@ -70,51 +76,45 @@ void main() {
     expect(find.byType(AlertDialog), findsNothing);
 
     await tester.tap(find.text('Save'));
-    await settle(tester);
-    expect(find.text('Upload to GitHub?'), findsOneWidget);
+    await waitFor(tester, find.text('Upload to GitHub?'));
     await tester.tap(find.text('Upload'));
-    await settle(tester);
+    await waitFor(tester, find.text('Uploaded to GitHub.'));
     expect(sync.calls, ['upload']);
-    expect(find.text('Uploaded to GitHub.'), findsOneWidget);
     expect(find.byType(AlertDialog), findsNothing);
   });
 
   testWidgets('opening an outdated book asks to update', (tester) async {
     final sync = _FakeSync(SyncStatus.updateAvailable);
     await open(tester, sync);
-    expect(find.text('Update from GitHub?'), findsOneWidget);
+    await waitFor(tester, find.text('Update from GitHub?'));
     expect(sync.calls, isEmpty);
     await tester.tap(find.text('Update'));
-    await settle(tester);
+    await waitFor(tester, find.text('Updated from GitHub.'));
     expect(sync.calls, ['update']);
-    expect(find.text('Updated from GitHub.'), findsOneWidget);
   });
 
   testWidgets('a conflict on save offers only to keep both', (tester) async {
     final sync = _FakeSync(SyncStatus.diverged);
     await open(tester, sync);
+    await waitFor(tester, find.text('Not now'));
     await tester.tap(find.text('Not now'));
-    await settle(tester);
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Save'));
-    await settle(tester);
-    expect(find.textContaining('• Cake'), findsOneWidget);
+    await waitFor(tester, find.textContaining('• Cake'));
     expect(find.text('Upload'), findsNothing);
     await tester.tap(find.text('Update and keep both'));
-    await settle(tester);
+    await waitFor(tester, find.textContaining('kept as "kept.epub"'));
     expect(sync.calls, ['update']);
-    expect(find.textContaining('kept as "kept.epub"'), findsOneWidget);
   });
 
   testWidgets('without a repo, saving points to the settings', (tester) async {
     await open(tester, null);
     await tester.tap(find.text('Save'));
-    await settle(tester);
+    await waitFor(tester, find.text('Set up'));
     await tester.tap(find.text('Set up'));
-    await settle(tester);
-    expect(find.text('GitHub Sharing'), findsOneWidget);
+    await waitFor(tester, find.text('GitHub Sharing'));
     await tester.enterText(find.byType(TextFormField), 'nonsense');
     await tester.tap(find.widgetWithText(FilledButton, 'Save').last);
-    await settle(tester);
-    expect(find.textContaining('Enter a GitHub repo'), findsOneWidget);
+    await waitFor(tester, find.textContaining('Enter a GitHub repo'));
   });
 }
