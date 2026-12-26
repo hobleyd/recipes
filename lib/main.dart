@@ -38,7 +38,11 @@ class _AppRouter extends ConsumerWidget {
         body: Center(child: CircularProgressIndicator()),
       ),
       error: (e, _) => const SetupScreen(),
-      data: (path) => path == null ? const SetupScreen() : const ReorderScreen(),
+      data: (path) => path == null
+          ? const SetupScreen()
+          // Keyed so opening another book starts afresh rather than keeping
+          // the previous book's chapters on screen.
+          : ReorderScreen(key: ValueKey(path)),
     );
   }
 }

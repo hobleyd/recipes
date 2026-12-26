@@ -11,11 +11,13 @@ class EpubService {
 
   Future<List<EpubPage>> loadPages() async {
     final bytes = await File(epubPath).readAsBytes();
-    final archive = ZipDecoder().decodeBytes(bytes);
-    return _parsePages(archive);
+    return pagesFromBytes(bytes);
   }
 
-  List<EpubPage> _parsePages(Archive archive) {
+  static List<EpubPage> pagesFromBytes(List<int> bytes) =>
+      _parsePages(ZipDecoder().decodeBytes(bytes));
+
+  static List<EpubPage> _parsePages(Archive archive) {
     final opfContent = _readText(archive, 'OEBPS/content.opf');
 
     // Manifest: id → href, and reverse href → id
@@ -1187,7 +1189,7 @@ $tablesHtml  $methodHtml
 
   // ── helpers ────────────────────────────────────────────────────────────────
 
-  String _readText(Archive archive, String name) {
+  static String _readText(Archive archive, String name) {
     final f = archive.findFile(name);
     if (f == null) throw Exception('$name not found in EPUB');
     return utf8.decode(f.content as List<int>);

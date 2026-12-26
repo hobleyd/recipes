@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'add_recipe_screen.dart';
 import 'epub_service.dart';
+import 'github_settings_dialog.dart';
+import 'github_sync_service.dart';
 import 'models.dart';
 import 'ocr_settings_dialog.dart';
 import 'providers.dart';
@@ -28,6 +30,11 @@ class _ReorderScreenState extends ConsumerState<ReorderScreen> {
   // the add/edit/import screen from a row action.
   bool _dirty = false;
 
+  // GitHub sharing. Only one sync runs at a time; a request made while one is
+  // running is remembered and handled when it finishes.
+  bool _syncing = false;
+  bool _syncQueued = false;
+
   final _rightScrollController = ScrollController();
 
   // Heights used to estimate scroll offsets (chapter header vs recipe tile).
@@ -37,6 +44,13 @@ class _ReorderScreenState extends ConsumerState<ReorderScreen> {
   // Extra right padding on each row so the drag handle doesn't sit under
   // the list's scrollbar, which otherwise steals mouse drags meant for it.
   static const _scrollbarGutter = 16.0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance
+        .addPostFrameCallback((_) => _syncWithGitHub(userInitiated: false));
+  }
 
   @override
   void dispose() {
@@ -284,6 +298,223 @@ class _ReorderScreenState extends ConsumerState<ReorderScreen> {
     }
   }
 
+  Future<void> _saveAndOfferUpload() async {
+    await _save();
+    if (_error == null && mounted) await _syncWithGitHub(userInitiated: true);
+  }
+
+  // ── GitHub sharing ─────────────────────────────────────────────────────────
+
+  void _snack(String message, {SnackBarAction? action}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: Text(message),
+        action: action,
+        persist: false,
+        duration: const Duration(seconds: 6),
+      ));
+  }
+
+  // Compares the book with GitHub's copy and asks what to do about any
+  // difference. When a book is merely opened (`userInitiated` false) we only
+  // speak up if GitHub has something new; after a save we offer to upload.
+  Future<void> _syncWithGitHub({required bool userInitiated}) async {
+    if (_syncing) {
+      _syncQueued = _syncQueued || userInitiated;
+      return;
+    }
+    setState(() => _syncing = true);
+    try {
+      final path = ref.read(epubPathProvider).value;
+      final service = await ref.read(githubSyncProvider.future);
+      if (!mounted || path == null) return;
+      if (service == null) {
+        if (userInitiated) {
+          _snack('Saved. You can share this book with family on GitHub.',
+              action: SnackBarAction(
+                  label: 'Set up', onPressed: _openGitHubSettings));
+        }
+        return;
+      }
+
+      var check = await service.check(path);
+      // Don't interrupt someone who has moved on to editing a recipe; wait
+      // until they're back, then look again as the book may have changed.
+      while (mounted && !(ModalRoute.of(context)?.isCurrent ?? true)) {
+        while (mounted && !(ModalRoute.of(context)?.isCurrent ?? true)) {
+          await Future<void>.delayed(const Duration(milliseconds: 300));
+        }
+        if (!mounted) return;
+        check = await service.check(path);
+      }
+      if (!mounted) return;
+      await _resolveSync(service, path, check, userInitiated: userInitiated);
+    } catch (e) {
+      _snack(userInitiated
+          ? 'GitHub: $e Your book is still saved on this computer.'
+          : "Couldn't check GitHub for updates: $e");
+    } finally {
+      if (mounted) {
+        setState(() => _syncing = false);
+        if (_syncQueued) {
+          _syncQueued = false;
+          _syncWithGitHub(userInitiated: true);
+        }
+      }
+    }
+  }
+
+  Future<void> _resolveSync(
+      GitHubSyncService service, String path, SyncCheck check,
+      {required bool userInitiated}) async {
+    final name = File(path).uri.pathSegments.last;
+    switch (check.status) {
+      case SyncStatus.upToDate:
+        if (userInitiated) _snack('This book matches the copy on GitHub.');
+
+      case SyncStatus.notOnGitHub:
+      case SyncStatus.localChanges:
+        if (!userInitiated) return;
+        final upload = await _askSync(
+          title: 'Upload to GitHub?',
+          body: check.status == SyncStatus.notOnGitHub
+              ? '"$name" isn\'t on GitHub yet. Upload it so your family can '
+                  'open it?'
+              : 'Upload your changes to "$name" so your family can get them?',
+          confirm: 'Upload',
+        );
+        if (!upload || !await _savePendingEdits()) return;
+        final result = await _withProgress(
+            'Uploading to GitHub…', () => service.upload(path));
+        if (!mounted) return;
+        if (result == SyncStatus.upToDate) {
+          _snack('Uploaded to GitHub.');
+        } else {
+          // Someone else uploaded while we were asking.
+          await _resolveSync(service, path, await service.check(path),
+              userInitiated: true);
+        }
+
+      case SyncStatus.updateAvailable:
+        final update = await _askSync(
+          title: 'Update from GitHub?',
+          body: '${check.remoteAuthor} has uploaded a newer version of '
+              '"$name". Update your copy?',
+          confirm: 'Update',
+        );
+        if (update) await _updateFromGitHub(service, path);
+
+      case SyncStatus.diverged:
+        final changes = check.localRecipeChanges;
+        const shown = 12;
+        final update = await _askSync(
+          title: 'GitHub has a different version',
+          body: '${check.remoteAuthor} has uploaded a different version of '
+              '"$name", and your copy has changes that aren\'t on GitHub.\n\n'
+              'Nothing will be overwritten. If you update, your version is '
+              'kept as a separate file next to this one, and you can then '
+              're-enter your changes and upload.'
+              '${changes.isEmpty ? '' : '\n\nRecipes that differ in your copy:\n'
+                  '${changes.take(shown).map((t) => '• $t').join('\n')}'
+                  '${changes.length > shown ? '\n…and ${changes.length - shown} more' : ''}'}',
+          confirm: 'Update and keep both',
+        );
+        if (update) await _updateFromGitHub(service, path);
+    }
+  }
+
+  Future<void> _updateFromGitHub(GitHubSyncService service, String path) async {
+    // Saving first means unsaved edits end up in the kept copy.
+    if (!await _savePendingEdits()) return;
+    final backup = await _withProgress(
+        'Updating from GitHub…', () => service.update(path));
+    if (!mounted) return;
+    ref.invalidate(epubPagesProvider);
+    final pages = await ref.read(epubPagesProvider.future);
+    if (!mounted) return;
+    setState(() {
+      _chapters = _buildChapters(pages);
+      _deletedPages.clear();
+      _dirty = false;
+      _saved = false;
+    });
+    _snack(backup == null
+        ? 'Updated from GitHub.'
+        : 'Updated from GitHub. Your version was kept as '
+            '"${File(backup).uri.pathSegments.last}".');
+  }
+
+  Future<bool> _savePendingEdits() async {
+    if (!mounted) return false;
+    if (_dirty) await _save();
+    return mounted && !_dirty;
+  }
+
+  Future<bool> _askSync({
+    required String title,
+    required String body,
+    required String confirm,
+  }) async {
+    final answer = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: SizedBox(
+            width: 440, child: SingleChildScrollView(child: Text(body))),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Not now'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(confirm),
+          ),
+        ],
+      ),
+    );
+    return answer ?? false;
+  }
+
+  // Blocks the screen while the book on disk is being read or replaced.
+  Future<T> _withProgress<T>(String label, Future<T> Function() work) async {
+    final navigator = Navigator.of(context);
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const CircularProgressIndicator(),
+              const SizedBox(width: 20),
+              Text(label),
+            ],
+          ),
+        ),
+      ),
+    );
+    try {
+      return await work();
+    } finally {
+      if (navigator.mounted) navigator.pop();
+    }
+  }
+
+  Future<void> _openGitHubSettings() async {
+    final saved = await showGitHubSettingsDialog(context, ref);
+    if (!saved || !mounted) return;
+    if (await ref.read(githubRepoProvider.future) == null) {
+      _snack('GitHub sharing is off.');
+    } else {
+      await _syncWithGitHub(userInitiated: true);
+    }
+  }
+
   // Navigates to the add/edit/import screen, saving any pending reorder
   // edits first so they aren't lost, then refreshes once we come back.
   //
@@ -300,6 +531,8 @@ class _ReorderScreenState extends ConsumerState<ReorderScreen> {
     String? autoImportAction,
     EpubChapter? targetChapter,
   }) async {
+    final book = File(ref.read(epubPathProvider).value!);
+    final savedBefore = await book.lastModified();
     if (_dirty) {
       await _save();
       if (_error != null) return;
@@ -354,6 +587,10 @@ class _ReorderScreenState extends ConsumerState<ReorderScreen> {
       _saved = false;
       _dirty = false;
     });
+
+    if (await book.lastModified() != savedBefore && mounted) {
+      await _syncWithGitHub(userInitiated: true);
+    }
   }
 
   Future<void> _openInInkworm() async {
@@ -557,7 +794,7 @@ class _ReorderScreenState extends ConsumerState<ReorderScreen> {
                     color: cs.onPrimaryContainer),
               ),
             FilledButton.tonal(
-              onPressed: _saving ? null : _save,
+              onPressed: _saving ? null : _saveAndOfferUpload,
               child: _saving
                   ? const SizedBox(
                       width: 16,
@@ -590,6 +827,10 @@ class _ReorderScreenState extends ConsumerState<ReorderScreen> {
                 await _showNewCookbookDialog();
               } else if (value == 'llm_settings') {
                 await showOcrSettingsDialog(context, ref);
+              } else if (value == 'github_check') {
+                await _syncWithGitHub(userInitiated: true);
+              } else if (value == 'github_settings') {
+                await _openGitHubSettings();
               }
             },
             itemBuilder: (_) => const [
@@ -607,6 +848,23 @@ class _ReorderScreenState extends ConsumerState<ReorderScreen> {
                   Icon(Icons.folder_open_outlined, size: 20),
                   SizedBox(width: 12),
                   Text('Open EPUB file…'),
+                ]),
+              ),
+              PopupMenuDivider(),
+              PopupMenuItem(
+                value: 'github_check',
+                child: Row(children: [
+                  Icon(Icons.sync, size: 20),
+                  SizedBox(width: 12),
+                  Text('Sync with GitHub…'),
+                ]),
+              ),
+              PopupMenuItem(
+                value: 'github_settings',
+                child: Row(children: [
+                  Icon(Icons.group_outlined, size: 20),
+                  SizedBox(width: 12),
+                  Text('GitHub Sharing…'),
                 ]),
               ),
               PopupMenuDivider(),
