@@ -27,6 +27,22 @@ class _Person {
     );
   }
 
+  // What pressing Save does when nothing has been changed.
+  Future<void> saveUnchanged() async {
+    final chapters = <EpubChapter>[];
+    for (final p in await EpubService(path).loadPages()) {
+      if (chapters.isEmpty || chapters.last.title != p.chapter) {
+        chapters.add(EpubChapter(title: p.chapter, pages: []));
+      }
+      chapters.last.pages.add(p);
+    }
+    final before = await File(path).readAsBytes();
+    // Zip timestamps have a two second resolution.
+    await Future<void>.delayed(const Duration(milliseconds: 2100));
+    await EpubService(path).reorderPages(chapters);
+    expect(await File(path).readAsBytes(), isNot(before));
+  }
+
   Future<List<String>> titles([String? other]) async =>
       (await EpubService(other ?? path).loadPages())
           .map((p) => p.title)
@@ -122,6 +138,48 @@ void main() {
     expect(await bob.service.upload(bob.path), SyncStatus.upToDate);
     await alice.service.update(alice.path);
     expect(await alice.titles(), containsAll(['Soup', 'Cake']));
+  });
+
+  test('a conflict can replace the local copy without keeping it', () async {
+    await share();
+    await alice.addRecipe('Soup');
+    await alice.service.upload(alice.path);
+    await bob.addRecipe('Cake');
+
+    expect(await bob.service.update(bob.path, keepLocal: false), isNull);
+    expect(await bob.titles(), await alice.titles());
+    expect(
+        File(bob.path).parent.listSync().where((f) => f.path.contains('my version')),
+        isEmpty);
+  });
+
+  test('saving without changes is not a difference', () async {
+    await alice.addRecipe('Soup');
+    await alice.service.upload(alice.path);
+    await File(alice.path).copy(bob.path);
+    await bob.saveUnchanged();
+    // Bob has never synced, so nothing but the contents can show it matches.
+    expect(await bob.status(), SyncStatus.upToDate);
+
+    // Real changes on either side are still noticed.
+    await bob.saveUnchanged();
+    await alice.addRecipe('Cake');
+    await alice.service.upload(alice.path);
+    expect(await bob.status(), SyncStatus.updateAvailable);
+    await bob.service.update(bob.path);
+    await bob.addRecipe('Pie');
+    expect(await bob.status(), SyncStatus.localChanges);
+  });
+
+  test('a first sync reports what differs on each side', () async {
+    await File(alice.path).copy(bob.path);
+    await alice.addRecipe('Soup');
+    await alice.service.upload(alice.path);
+    await bob.addRecipe('Cake');
+    final check = await bob.service.check(bob.path);
+    expect(check.syncedBefore, isFalse);
+    expect(check.localRecipeChanges, ['Cake']);
+    expect(check.missingRecipes, ['Soup']);
   });
 
   test('an unrelated book of the same name is kept', () async {

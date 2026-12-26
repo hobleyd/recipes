@@ -14,7 +14,7 @@ A Flutter desktop app for managing a personal recipe ebook. It reads and writes 
 - **Import from pasted text** — paste any recipe text (e.g. copied from an email or note) and the app uses your configured LLM to parse it into a new recipe.
 - **Reorder screen as the main hub** — the app opens straight into the chapter/recipe reorder screen, with add, edit, import, and delete actions available directly on each row.
 - **Delete recipes from the reorder screen** — remove a recipe directly from the reorder list, without opening it first.
-- **Share through GitHub** — set a repo under *GitHub Sharing…* and the app offers to upload the book after each save, and to update it on opening when the repo has a different book of the same name. Uploads are refused if someone else has changed the book since you last synced; your version is then kept as a separate file. Needs `git` and an SSH key with write access to the repo.
+- **Share through GitHub** — set a repo under *GitHub Sharing…* and the app offers to upload the book after each save, and to update it on opening when the repo has a different book of the same name. Uploads are refused if someone else has changed the book since you last synced; you then choose whether to keep your version as a separate file or replace it. Needs `git` and an SSH key with write access to the repo.
 - **Open in Inkworm** — a toolbar button launches the sibling Inkworm ePub reader with the currently open book.
 
 ## Architecture

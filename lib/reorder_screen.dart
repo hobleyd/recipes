@@ -11,6 +11,8 @@ import 'models.dart';
 import 'ocr_settings_dialog.dart';
 import 'providers.dart';
 
+enum _SyncChoice { notNow, confirm, alternative }
+
 class ReorderScreen extends ConsumerStatefulWidget {
   const ReorderScreen({super.key});
 
@@ -385,7 +387,7 @@ class _ReorderScreenState extends ConsumerState<ReorderScreen> {
               : 'Upload your changes to "$name" so your family can get them?',
           confirm: 'Upload',
         );
-        if (!upload || !await _savePendingEdits()) return;
+        if (upload != _SyncChoice.confirm || !await _savePendingEdits()) return;
         final result = await _withProgress(
             'Uploading to GitHub…', () => service.upload(path));
         if (!mounted) return;
@@ -404,32 +406,50 @@ class _ReorderScreenState extends ConsumerState<ReorderScreen> {
               '"$name". Update your copy?',
           confirm: 'Update',
         );
-        if (update) await _updateFromGitHub(service, path);
+        if (update == _SyncChoice.confirm) {
+          await _updateFromGitHub(service, path);
+        }
 
       case SyncStatus.diverged:
-        final changes = check.localRecipeChanges;
-        const shown = 12;
-        final update = await _askSync(
+        String list(String heading, List<String> titles) {
+          const shown = 12;
+          if (titles.isEmpty) return '';
+          final more = titles.length - shown;
+          return '\n\n$heading\n'
+              '${titles.take(shown).map((t) => '• $t').join('\n')}'
+              '${more > 0 ? '\n…and $more more' : ''}';
+        }
+
+        final choice = await _askSync(
           title: 'GitHub has a different version',
-          body: '${check.remoteAuthor} has uploaded a different version of '
-              '"$name", and your copy has changes that aren\'t on GitHub.\n\n'
-              'Nothing will be overwritten. If you update, your version is '
-              'kept as a separate file next to this one, and you can then '
-              're-enter your changes and upload.'
-              '${changes.isEmpty ? '' : '\n\nRecipes that differ in your copy:\n'
-                  '${changes.take(shown).map((t) => '• $t').join('\n')}'
-                  '${changes.length > shown ? '\n…and ${changes.length - shown} more' : ''}'}',
-          confirm: 'Update and keep both',
+          body: '${check.syncedBefore ? '${check.remoteAuthor} has uploaded a different version of '
+                  '"$name", and your copy has changes that aren\'t on GitHub.' : 'Your copy of "$name" is different from the one '
+                  '${check.remoteAuthor} uploaded. This book hasn\'t been '
+                  'synced on this computer before, so it isn\'t possible to '
+                  'tell which is newer.'}\n\n'
+              '• Keep both: get the GitHub version, and keep yours as a '
+              'separate file next to it.\n'
+              '• Replace mine: get the GitHub version and discard yours. This '
+              'can\'t be undone.'
+              '${list('Recipes that differ in your copy:', check.localRecipeChanges)}'
+              '${list('Recipes only on GitHub:', check.missingRecipes)}',
+          confirm: 'Keep both',
+          alternative: 'Replace mine',
         );
-        if (update) await _updateFromGitHub(service, path);
+        if (choice != _SyncChoice.notNow) {
+          await _updateFromGitHub(service, path,
+              keepLocal: choice == _SyncChoice.confirm);
+        }
     }
   }
 
-  Future<void> _updateFromGitHub(GitHubSyncService service, String path) async {
+  Future<void> _updateFromGitHub(GitHubSyncService service, String path,
+      {bool keepLocal = true}) async {
     // Saving first means unsaved edits end up in the kept copy.
     if (!await _savePendingEdits()) return;
     final backup = await _withProgress(
-        'Updating from GitHub…', () => service.update(path));
+        'Updating from GitHub…',
+        () => service.update(path, keepLocal: keepLocal));
     if (!mounted) return;
     ref.invalidate(epubPagesProvider);
     final pages = await ref.read(epubPagesProvider.future);
@@ -452,12 +472,13 @@ class _ReorderScreenState extends ConsumerState<ReorderScreen> {
     return mounted && !_dirty;
   }
 
-  Future<bool> _askSync({
+  Future<_SyncChoice> _askSync({
     required String title,
     required String body,
     required String confirm,
+    String? alternative,
   }) async {
-    final answer = await showDialog<bool>(
+    final answer = await showDialog<_SyncChoice>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: Text(title),
@@ -465,17 +486,24 @@ class _ReorderScreenState extends ConsumerState<ReorderScreen> {
             width: 440, child: SingleChildScrollView(child: Text(body))),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
+            onPressed: () => Navigator.pop(ctx, _SyncChoice.notNow),
             child: const Text('Not now'),
           ),
+          if (alternative != null)
+            TextButton(
+              style: TextButton.styleFrom(
+                  foregroundColor: Theme.of(ctx).colorScheme.error),
+              onPressed: () => Navigator.pop(ctx, _SyncChoice.alternative),
+              child: Text(alternative),
+            ),
           FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
+            onPressed: () => Navigator.pop(ctx, _SyncChoice.confirm),
             child: Text(confirm),
           ),
         ],
       ),
     );
-    return answer ?? false;
+    return answer ?? _SyncChoice.notNow;
   }
 
   // Blocks the screen while the book on disk is being read or replaced.

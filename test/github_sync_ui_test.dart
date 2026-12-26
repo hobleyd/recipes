@@ -28,9 +28,9 @@ class _FakeSync implements GitHubSyncService {
   }
 
   @override
-  Future<String?> update(String epubPath) async {
-    calls.add('update');
-    final kept = status == SyncStatus.diverged ? '/x/kept.epub' : null;
+  Future<String?> update(String epubPath, {bool keepLocal = true}) async {
+    calls.add(keepLocal ? 'update' : 'replace');
+    final kept = keepLocal && status == SyncStatus.diverged ? '/x/kept.epub' : null;
     status = SyncStatus.upToDate;
     return kept;
   }
@@ -93,7 +93,7 @@ void main() {
     expect(sync.calls, ['update']);
   });
 
-  testWidgets('a conflict on save offers only to keep both', (tester) async {
+  testWidgets('a conflict on save offers to keep both, not to upload', (tester) async {
     final sync = _FakeSync(SyncStatus.diverged);
     await open(tester, sync);
     await waitFor(tester, find.text('Not now'));
@@ -102,9 +102,18 @@ void main() {
     await tester.tap(find.text('Save'));
     await waitFor(tester, find.textContaining('• Cake'));
     expect(find.text('Upload'), findsNothing);
-    await tester.tap(find.text('Update and keep both'));
+    await tester.tap(find.text('Keep both'));
     await waitFor(tester, find.textContaining('kept as "kept.epub"'));
     expect(sync.calls, ['update']);
+  });
+
+  testWidgets('a conflict can replace the local copy', (tester) async {
+    final sync = _FakeSync(SyncStatus.diverged);
+    await open(tester, sync);
+    await waitFor(tester, find.text('Replace mine'));
+    await tester.tap(find.text('Replace mine'));
+    await waitFor(tester, find.text('Updated from GitHub.'));
+    expect(sync.calls, ['replace']);
   });
 
   testWidgets('without a repo, saving points to the settings', (tester) async {

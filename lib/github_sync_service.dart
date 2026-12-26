@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
+import 'package:crypto/crypto.dart';
 
 import 'epub_service.dart';
 
@@ -11,7 +13,7 @@ enum SyncStatus {
   /// GitHub has no book with this name.
   notOnGitHub,
 
-  /// Both copies are identical.
+  /// Both copies have the same recipes, even if the files aren't identical.
   upToDate,
 
   /// Only the local copy has changed: safe to upload.
@@ -43,8 +45,19 @@ class SyncCheck {
   /// [status] is [SyncStatus.diverged].
   final List<String> localRecipeChanges;
 
+  /// Recipes on GitHub that the local copy doesn't have. Only filled in when
+  /// [status] is [SyncStatus.diverged].
+  final List<String> missingRecipes;
+
+  /// False if this book has never been synced here, in which case we know the
+  /// copies differ but not which of them changed.
+  final bool syncedBefore;
+
   const SyncCheck(this.status,
-      {this.remoteAuthor, this.localRecipeChanges = const []});
+      {this.remoteAuthor,
+      this.localRecipeChanges = const [],
+      this.missingRecipes = const [],
+      this.syncedBefore = true});
 }
 
 /// Everything one fetch tells us about a book.
@@ -100,12 +113,15 @@ class GitHubSyncService {
               ['log', '-1', '--format=%an', snap.commit!, '--', snap.repoPath]))
           .trim();
     }
+    final (changed, missing) = snap.status == SyncStatus.diverged
+        ? await _recipeDifferences(snap)
+        : (const <String>[], const <String>[]);
     return SyncCheck(
       snap.status,
       remoteAuthor: author,
-      localRecipeChanges: snap.status == SyncStatus.diverged
-          ? await _localRecipeChanges(snap)
-          : const [],
+      localRecipeChanges: changed,
+      missingRecipes: missing,
+      syncedBefore: snap.baseBlob != null,
     );
   }
 
@@ -135,8 +151,9 @@ class GitHubSyncService {
   }
 
   /// Replaces the local book with GitHub's. If the local copy has anything
-  /// GitHub has never seen, it's kept alongside and its path returned.
-  Future<String?> update(String epubPath) async {
+  /// GitHub has never seen, it's kept alongside and its path returned, unless
+  /// [keepLocal] is false.
+  Future<String?> update(String epubPath, {bool keepLocal = true}) async {
     final snap = await _snapshot(epubPath);
     if (snap.remoteBlob == null) {
       throw const GitHubSyncException('This book is no longer on GitHub.');
@@ -153,7 +170,7 @@ class GitHubSyncService {
 
     final target = await File(epubPath).resolveSymbolicLinks();
     String? backup;
-    if (snap.status != SyncStatus.updateAvailable) {
+    if (keepLocal && snap.status != SyncStatus.updateAvailable) {
       backup = await _backupPath(epubPath);
       // The exact bytes we compared, even if the file has changed since.
       await File(backup)
@@ -190,9 +207,9 @@ class GitHubSyncService {
     final SyncStatus status;
     if (remoteBlob == null) {
       status = SyncStatus.notOnGitHub;
-    } else if (remoteBlob == localBlob) {
+    } else if (await _sameBook(remoteBlob, localBlob)) {
       status = SyncStatus.upToDate;
-      if (baseBlob != localBlob) await _recordBase(epubPath, localBlob);
+      if (baseBlob != remoteBlob) await _recordBase(epubPath, remoteBlob);
     } else if (await _wasOnGitHub(commit!, repoPath, localBlob)) {
       status = SyncStatus.updateAvailable;
     } else if (remoteBlob == baseBlob) {
@@ -239,10 +256,91 @@ class GitHubSyncService {
       'log', '-m', '--full-history', '--no-renames', '--format=', '--raw', //
       '--no-abbrev', commit, '--', path,
     ]);
-    return log.contains(blob);
+    final versions = RegExp(r'^:+[0-7 ]+ ([0-9a-f ]+) [A-Z]+\t', multiLine: true)
+        .allMatches(log)
+        .expand((m) => m.group(1)!.split(' '))
+        .where((b) => b.contains(RegExp('[^0]')))
+        .toSet();
+    if (versions.contains(blob)) return true;
+    for (final version in versions) {
+      if (await _sameBook(version, blob)) return true;
+    }
+    return false;
   }
 
-  Future<List<String>> _localRecipeChanges(_Snapshot snap) async {
+  Future<bool> _sameBook(String a, String b) async =>
+      a == b || await _fingerprint(a) == await _fingerprint(b);
+
+  File get _fingerprintsFile =>
+      File('${cacheDir.path}/recipe-manager-fingerprints-v1.json');
+
+  /// Identifies a book by its contents. Cached, since every past version of
+  /// the book may need checking and a version never changes.
+  Future<String> _fingerprint(String blob) async {
+    final cache = await _readJson(_fingerprintsFile);
+    final known = cache[blob];
+    if (known != null) return known;
+    final bytes = await _readBlob(blob);
+    final print = await Isolate.run(() => contentFingerprint(bytes));
+    cache[blob] = print;
+    await _fingerprintsFile.writeAsString(jsonEncode(cache), flush: true);
+    return print;
+  }
+
+  /// A hash of everything in the book a reader would notice. Saving always
+  /// produces different bytes, because the zip holds timestamps and the table
+  /// of contents gets renumbered, and Calibre adds notes of its own; none of
+  /// that means somebody changed a recipe.
+  static String contentFingerprint(List<int> epub) {
+    try {
+      final parts = <String>[];
+      for (final f in ZipDecoder().decodeBytes(epub).files) {
+        if (!f.isFile || f.name == 'META-INF/calibre_bookmarks.txt') continue;
+        var content = f.content as List<int>;
+        if (f.name == 'OEBPS/toc.ncx') {
+          content = utf8.encode(utf8
+              .decode(content)
+              .replaceAll(RegExp(r'\s*playOrder="\d+"'), '')
+              .replaceAll(RegExp(r'\s+'), ' ')
+              .replaceAll('> <', '><'));
+        } else if (f.name == 'OEBPS/Text/index_split_001.xhtml') {
+          // The generated contents page, where saving can move blank lines.
+          content = utf8.encode(utf8
+              .decode(content)
+              .replaceAll(RegExp(r'<p\b[^>]*>(?:&#160;|&nbsp;|\s)*</p>'), '')
+              .replaceAll(RegExp(r'\s+'), ' ')
+              .replaceAll('> <', '><'));
+        } else if (f.name == 'OEBPS/content.opf') {
+          content = utf8.encode(utf8
+              .decode(content)
+              .replaceAll(
+                  RegExp(r'<meta\b[^>]*\bname="calibre:[^>]*>'), '')
+              .replaceAll(
+                  RegExp(r'<dc:contributor\b[^>]*>[^<]*calibre[^<]*'
+                      r'</dc:contributor>'),
+                  '')
+              .replaceAll(
+                  RegExp(r'<dc:date\b[^>]*event="modification"[^>]*>[^<]*'
+                      r'</dc:date>'),
+                  '')
+              .replaceAll(RegExp(r'\s+'), ' ')
+              .replaceAll('> <', '><'));
+        }
+        parts.add('${f.name}\x00${sha256.convert(content)}');
+      }
+      if (parts.isNotEmpty) {
+        parts.sort();
+        return sha256.convert(utf8.encode(parts.join('\n'))).toString();
+      }
+    } catch (_) {
+      // Not a readable book: fall through and compare it byte for byte.
+    }
+    return 'raw:${sha256.convert(epub)}';
+  }
+
+  /// Recipes changed locally, and recipes only GitHub has.
+  Future<(List<String>, List<String>)> _recipeDifferences(
+      _Snapshot snap) async {
     try {
       final localBytes = await _readBlob(snap.localBlob);
       final otherBytes = await _readBlob(snap.baseBlob ?? snap.remoteBlob!);
@@ -252,7 +350,9 @@ class GitHubSyncService {
         'Text/index_split_001.xhtml',
         'Text/attributions.xhtml',
       };
-      return [
+      final remoteBytes = await _readBlob(snap.remoteBlob!);
+      final base = snap.baseBlob == null ? null : other;
+      final changed = [
         for (final p in EpubService.pagesFromBytes(localBytes))
           if (!generated.contains(p.href) &&
               local['OEBPS/${p.href}'] != other['OEBPS/${p.href}'])
@@ -261,8 +361,15 @@ class GitHubSyncService {
           for (final p in EpubService.pagesFromBytes(otherBytes))
             if (!local.containsKey('OEBPS/${p.href}')) '${p.title} (deleted)',
       ];
+      final missing = [
+        for (final p in EpubService.pagesFromBytes(remoteBytes))
+          if (!local.containsKey('OEBPS/${p.href}') &&
+              !(base?.containsKey('OEBPS/${p.href}') ?? false))
+            p.title,
+      ];
+      return (changed, missing);
     } catch (_) {
-      return const []; // Only a hint; the dialog copes without it.
+      return (const <String>[], const <String>[]); // Only a hint; the dialog copes without it.
     }
   }
 
@@ -289,12 +396,15 @@ class GitHubSyncService {
 
   File get _basesFile => File('${cacheDir.path}/recipe-manager-sync.json');
 
-  Future<Map<String, String>> _readBases() async {
+  Future<Map<String, String>> _readBases() => _readJson(_basesFile);
+
+  Future<Map<String, String>> _readJson(File file) async {
     try {
       return Map<String, String>.from(
-          jsonDecode(await _basesFile.readAsString()) as Map);
+          jsonDecode(await file.readAsString()) as Map);
     } catch (_) {
-      // Missing or damaged: books just count as diverged, which is safe.
+      // Missing or damaged. Without a sync record, a book that differs counts
+      // as diverged, which is safe; fingerprints are just worked out again.
       return {};
     }
   }
